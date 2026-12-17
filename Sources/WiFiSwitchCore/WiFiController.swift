@@ -24,23 +24,27 @@ public protocol WiFiControlling: AnyObject {
     func apply(_ rule: WiFiRule) throws
 }
 
-/// The single privileged network mutator. It only runs IPv4 `networksetup` operations on
-/// the auto-detected Wi-Fi service; DNS and other network services are never touched.
+/// The single privileged network mutator. It only changes IPv4, DNS servers and DNS search
+/// domains of the auto-detected Wi-Fi service; other network services are never touched.
 public final class NetworksetupWiFiController: WiFiControlling, @unchecked Sendable {
     public static let defaultNetworksetupPath = "/usr/sbin/networksetup"
+    public static let defaultScutilPath = "/usr/sbin/scutil"
 
     public let runner: CommandRunning
     public let networksetupPath: String
+    public let scutilPath: String
 
     private let lock = NSLock()
     private var cachedService: WiFiService?
 
     public init(
         runner: CommandRunning = ProcessCommandRunner(),
-        networksetupPath: String = NetworksetupWiFiController.defaultNetworksetupPath
+        networksetupPath: String = NetworksetupWiFiController.defaultNetworksetupPath,
+        scutilPath: String = NetworksetupWiFiController.defaultScutilPath
     ) {
         self.runner = runner
         self.networksetupPath = networksetupPath
+        self.scutilPath = scutilPath
     }
 
     public func currentSSID() throws -> String? {
@@ -53,11 +57,14 @@ public final class NetworksetupWiFiController: WiFiControlling, @unchecked Senda
         let ssid = try readSSID(for: service)
         let output = try runChecked(["-getinfo", service.serviceName])
         let config = NetworksetupParser.parseIPv4Config(fromGetInfoOutput: output)
+        let dns = readDNSSettings(interfaceName: service.interfaceName)
         return WiFiSnapshot(
             ssid: ssid,
             interfaceName: service.interfaceName,
             serviceName: service.serviceName,
-            config: config
+            config: config,
+            dnsServers: dns.servers,
+            searchDomains: dns.searchDomains
         )
     }
 
@@ -68,6 +75,10 @@ public final class NetworksetupWiFiController: WiFiControlling, @unchecked Senda
         switch rule.mode {
         case .dhcp:
             _ = try runChecked(["-setdhcp", service.serviceName])
+            // A previous fixed-IP rule may have installed manual DNS/search domains. Let
+            // DHCP supply them again instead of leaving another network's resolvers behind.
+            _ = try runChecked(["-setdnsservers", service.serviceName, "Empty"])
+            _ = try runChecked(["-setsearchdomains", service.serviceName, "Empty"])
         case .staticIPv4:
             guard let config = rule.staticConfig, config.isValid else {
                 throw NetworkError.invalidRule(rule.ssid)
@@ -76,6 +87,14 @@ public final class NetworksetupWiFiController: WiFiControlling, @unchecked Senda
                 "-setmanual", service.serviceName,
                 config.ipAddress, config.subnetMask, config.router,
             ])
+            if let dnsServers = config.dnsServers {
+                let values = dnsServers.isEmpty ? ["Empty"] : dnsServers
+                _ = try runChecked(["-setdnsservers", service.serviceName] + values)
+            }
+            if let searchDomains = config.searchDomains {
+                let values = searchDomains.isEmpty ? ["Empty"] : searchDomains
+                _ = try runChecked(["-setsearchdomains", service.serviceName] + values)
+            }
         }
     }
 
@@ -136,6 +155,20 @@ public final class NetworksetupWiFiController: WiFiControlling, @unchecked Senda
             )
         }
         return result.standardOutput
+    }
+
+    /// `networksetup -getdnsservers` only knows manually configured servers. Effective DNS
+    /// (including the DHCP-provided servers that are lost by `-setmanual`) comes from
+    /// `scutil --dns`. Failure to read it must not make the whole snapshot unavailable.
+    private func readDNSSettings(interfaceName: String) -> DNSSettings {
+        guard let result = try? runner.run(executable: scutilPath, arguments: ["--dns"]),
+              result.terminationStatus == 0 else {
+            return DNSSettings()
+        }
+        return NetworksetupParser.parseDNSConfiguration(
+            fromScutilDNSOutput: result.standardOutput,
+            interfaceName: interfaceName
+        )
     }
 
     private static func message(from result: CommandResult) -> String {

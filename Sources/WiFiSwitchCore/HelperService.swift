@@ -103,7 +103,12 @@ public final class HelperService {
                   StaticIPv4Config(ipAddress: ip, subnetMask: mask, router: router).isValid else {
                 return failure("当前连接还没有取得完整、有效的 IPv4 地址、子网掩码和路由器。请稍候重试。")
             }
-            staticConfig = StaticIPv4Config(ipAddress: ip, subnetMask: mask, router: router)
+            var captured = StaticIPv4Config(ipAddress: ip, subnetMask: mask, router: router)
+            // DNS/search domains are part of the working DHCP configuration. Without them
+            // `networksetup -setmanual` can leave macOS with no resolver at all.
+            if !snapshot.dnsServers.isEmpty { captured.dnsServers = snapshot.dnsServers }
+            if !snapshot.searchDomains.isEmpty { captured.searchDomains = snapshot.searchDomains }
+            staticConfig = captured
         }
 
         let rule = WiFiRule(

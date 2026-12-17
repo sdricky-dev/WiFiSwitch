@@ -15,6 +15,8 @@ private enum StubError: LocalizedError {
 private final class StubWiFiController: WiFiControlling {
     var ssid: String?
     var config: IPv4Config?
+    var dnsServers: [String] = []
+    var searchDomains: [String] = []
     var applyError: String?
     var snapshotError: String?
     var ssidReadError: String?
@@ -35,7 +37,9 @@ private final class StubWiFiController: WiFiControlling {
             ssid: ssid,
             interfaceName: "en0",
             serviceName: "Wi-Fi",
-            config: config ?? IPv4Config(mode: .unknown)
+            config: config ?? IPv4Config(mode: .unknown),
+            dnsServers: dnsServers,
+            searchDomains: searchDomains
         )
     }
 
@@ -50,6 +54,8 @@ private final class StubWiFiController: WiFiControlling {
                 subnetMask: IPv4Fixtures.dhcp.subnetMask,
                 router: IPv4Fixtures.dhcp.router
             )
+            dnsServers = []
+            searchDomains = []
         case .staticIPv4:
             if let staticConfig = rule.staticConfig {
                 config = IPv4Config(
@@ -58,6 +64,8 @@ private final class StubWiFiController: WiFiControlling {
                     subnetMask: staticConfig.subnetMask,
                     router: staticConfig.router
                 )
+                if let dns = staticConfig.dnsServers { dnsServers = dns }
+                if let domains = staticConfig.searchDomains { searchDomains = domains }
             }
         }
     }
@@ -173,6 +181,83 @@ final class IPv4AndRuleValidationTests: SelfTestCase {
         XCTAssertFalse(IPv4Fixtures.dhcp.matches(staticRule))
         let partial = IPv4Config(mode: .manual, ipAddress: "192.168.4.185", subnetMask: "255.255.252.0", router: nil)
         XCTAssertFalse(partial.matches(staticRule))
+    }
+
+    func testNetworkAddressAndSearchDomainValidation() {
+        for good in ["114.114.114.114", "1.1.1.1", "2001:4860:4860::8888", "fe80::1"] {
+            XCTAssertTrue(NetworkAddressValidator.isValidIPAddress(good), good)
+        }
+        for bad in ["", "114.114.114", "999.1.1.1", "dns.example.com", " 8.8.8.8", "8.8.8.8 "] {
+            XCTAssertFalse(NetworkAddressValidator.isValidIPAddress(bad), bad)
+        }
+
+        for good in ["lan", "corp.example.com", "example-1.local"] {
+            XCTAssertTrue(NetworkAddressValidator.isValidSearchDomain(good), good)
+        }
+        for bad in ["", "bad domain", "bad/domain", "bad\tdomain", String(repeating: "a", count: 254)] {
+            XCTAssertFalse(NetworkAddressValidator.isValidSearchDomain(bad), bad)
+        }
+    }
+
+    func testRuleValidationIncludesDNSServersAndSearchDomains() {
+        let validConfig = StaticIPv4Config(
+            ipAddress: "192.168.4.185", subnetMask: "255.255.252.0", router: "192.168.4.1",
+            dnsServers: ["114.114.114.114", "2001:4860:4860::8888"],
+            searchDomains: ["lan", "corp.example.com"]
+        )
+        XCTAssertTrue(validConfig.isValid)
+        XCTAssertNoThrow(try RuleValidator.validate(WiFiRule(ssid: "Office", mode: .staticIPv4, staticConfig: validConfig)))
+
+        let badDNS = StaticIPv4Config(
+            ipAddress: "192.168.4.185", subnetMask: "255.255.252.0", router: "192.168.4.1",
+            dnsServers: ["not-an-ip"]
+        )
+        XCTAssertThrowsError(try RuleValidator.validate(WiFiRule(ssid: "Office", mode: .staticIPv4, staticConfig: badDNS))) { error in
+            XCTAssertTrue((error as? RuleValidationError)?.errorDescription?.contains("DNS") == true)
+        }
+
+        let badDomain = StaticIPv4Config(
+            ipAddress: "192.168.4.185", subnetMask: "255.255.252.0", router: "192.168.4.1",
+            searchDomains: ["bad domain"]
+        )
+        XCTAssertThrowsError(try RuleValidator.validate(WiFiRule(ssid: "Office", mode: .staticIPv4, staticConfig: badDomain))) { error in
+            XCTAssertTrue((error as? RuleValidationError)?.errorDescription?.contains("搜索域") == true)
+        }
+    }
+
+    func testConfigMatchingIncludesCapturedDNSAndSearchDomains() {
+        let strictConfig = StaticIPv4Config(
+            ipAddress: "192.168.4.185", subnetMask: "255.255.252.0", router: "192.168.4.1",
+            dnsServers: ["114.114.114.114"], searchDomains: ["lan"]
+        )
+        let rule = WiFiRule(ssid: "Office", mode: .staticIPv4, staticConfig: strictConfig)
+        let live = IPv4Fixtures.config(IPv4Fixtures.manualA)
+
+        XCTAssertFalse(live.matches(rule), "未传入实时 DNS 时应视为不匹配，以便补写 DNS")
+        XCTAssertTrue(live.matches(rule, dnsServers: ["114.114.114.114"], searchDomains: ["lan"]))
+        XCTAssertTrue(live.matches(rule, dnsServers: [" 114.114.114.114 "], searchDomains: ["LAN"]))
+        XCTAssertFalse(live.matches(rule, dnsServers: [], searchDomains: ["lan"]))
+        XCTAssertFalse(live.matches(rule, dnsServers: ["8.8.8.8"], searchDomains: ["lan"]))
+        XCTAssertFalse(live.matches(rule, dnsServers: ["114.114.114.114"], searchDomains: ["corp.local"]))
+        XCTAssertFalse(live.matches(rule, dnsServers: ["114.114.114.114"], searchDomains: []))
+
+        // Rules created before DNS capture remain IPv4-only for matching.
+        let legacy = WiFiRule(ssid: "Office", mode: .staticIPv4, staticConfig: IPv4Fixtures.manualA)
+        XCTAssertTrue(live.matches(legacy))
+    }
+
+    func testSnapshotDecodesLegacyPayloadWithoutDNSFields() throws {
+        let json = """
+        {"ssid":"Home","interfaceName":"en0","serviceName":"Wi-Fi","config":{"mode":"dhcp","ipAddress":"192.168.4.185","subnetMask":"255.255.252.0","router":"192.168.4.1"}}
+        """
+        let snapshot = try JSONDecoder().decode(WiFiSnapshot.self, from: Data(json.utf8))
+        XCTAssertEqual(snapshot.ssid, "Home")
+        XCTAssertEqual(snapshot.config, IPv4Fixtures.dhcp)
+        XCTAssertEqual(snapshot.dnsServers, [])
+        XCTAssertEqual(snapshot.searchDomains, [])
+
+        let roundTrip = try JSONDecoder().decode(WiFiSnapshot.self, from: JSONEncoder().encode(snapshot))
+        XCTAssertEqual(roundTrip, snapshot)
     }
 }
 
@@ -316,6 +401,65 @@ final class NetworksetupParserTests: SelfTestCase {
         XCTAssertEqual(config, IPv4Config(mode: .manual))
         XCTAssertFalse(config.isValidForStaticBinding)
     }
+
+    func testScutilDNSUsesWiFiInterfaceAndIgnoresMDNSResolvers() {
+        let output = """
+        DNS configuration
+
+        resolver #1
+          search domain[0] : lan
+          nameserver[0] : 114.114.114.114
+          if_index : 15 (en0)
+          flags    : Request A records
+
+        resolver #2
+          domain   : local
+          options  : mdns
+          nameserver[0] : 224.0.0.251
+          if_index : 15 (en0)
+
+        resolver #3
+          nameserver[0] : 8.8.8.8
+          if_index : 9 (en1)
+
+        DNS configuration (for scoped queries)
+
+        resolver #1
+          search domain[0] : lan
+          nameserver[0] : 114.114.114.114
+          if_index : 15 (en0)
+        """
+        let dns = NetworksetupParser.parseDNSConfiguration(fromScutilDNSOutput: output, interfaceName: "en0")
+        XCTAssertEqual(dns.servers, ["114.114.114.114"])
+        XCTAssertEqual(dns.searchDomains, ["lan"])
+    }
+
+    func testScutilDNSMatchesInterfaceAndFallsBackToFirstUnicastResolver() {
+        let output = """
+        DNS configuration
+
+        resolver #1
+          search domain[0] : corp.local
+          nameserver[0] : 10.0.0.1
+          if_index : 9 (en1)
+
+        resolver #2
+          search domain[0] : lan
+          nameserver[0] : 192.168.50.1
+          nameserver[1] : 192.168.50.2
+          if_index : 15 (en0)
+        """
+        let wifi = NetworksetupParser.parseDNSConfiguration(fromScutilDNSOutput: output, interfaceName: "en0")
+        XCTAssertEqual(wifi.servers, ["192.168.50.1", "192.168.50.2"])
+        XCTAssertEqual(wifi.searchDomains, ["lan"])
+
+        let fallback = NetworksetupParser.parseDNSConfiguration(fromScutilDNSOutput: output, interfaceName: nil)
+        XCTAssertEqual(fallback.servers, ["10.0.0.1"])
+        XCTAssertEqual(fallback.searchDomains, ["corp.local"])
+
+        let noInterface = NetworksetupParser.parseDNSConfiguration(fromScutilDNSOutput: "DNS configuration\n", interfaceName: "en0")
+        XCTAssertEqual(noInterface, DNSSettings())
+    }
 }
 
 // MARK: - Rule store
@@ -435,5 +579,31 @@ final class RuleStoreTests: SelfTestCase {
         XCTAssertThrowsError(try store.load()) { error in
             XCTAssertEqual(error as? RuleStoreError, .duplicateSSID("Home"))
         }
+    }
+
+    func testLegacyStaticRuleWithoutDNSLoadsAndNewFieldsRoundTrip() throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try """
+        {"version":1,"rules":[{"isEnabled":true,"mode":"static","ssid":"Legacy","staticConfig":{"ipAddress":"192.168.4.185","subnetMask":"255.255.252.0","router":"192.168.4.1"},"updatedAt":"2026-01-01T00:00:00Z"}]}
+        """.write(to: fileURL, atomically: true, encoding: .utf8)
+        try store.load()
+
+        let legacy = try XCTUnwrap(store.rule(for: "Legacy"))
+        XCTAssertEqual(legacy.mode, .staticIPv4)
+        XCTAssertEqual(legacy.staticConfig?.ipAddress, "192.168.4.185")
+        XCTAssertNil(legacy.staticConfig?.dnsServers)
+        XCTAssertNil(legacy.staticConfig?.searchDomains)
+
+        let config = StaticIPv4Config(
+            ipAddress: "192.168.4.185", subnetMask: "255.255.252.0", router: "192.168.4.1",
+            dnsServers: ["114.114.114.114"], searchDomains: ["lan"]
+        )
+        try store.upsert(WiFiRule(ssid: "Legacy", mode: .staticIPv4, staticConfig: config, updatedAt: date(200)))
+
+        let reloaded = RuleStore(fileURL: fileURL)
+        try reloaded.load()
+        XCTAssertEqual(reloaded.rule(for: "Legacy")?.staticConfig, config)
+        XCTAssertEqual(reloaded.rule(for: "Legacy")?.staticConfig?.dnsServers, ["114.114.114.114"])
+        XCTAssertEqual(reloaded.rule(for: "Legacy")?.staticConfig?.searchDomains, ["lan"])
     }
 }

@@ -14,8 +14,14 @@ private enum Fixtures {
     static let dhcp = IPv4Config(
         mode: .dhcp, ipAddress: "192.168.4.185", subnetMask: "255.255.252.0", router: "192.168.4.1"
     )
+    static let dns = ["114.114.114.114"]
+    static let searchDomains = ["lan"]
     static let staticA = StaticIPv4Config(ipAddress: "192.168.4.185", subnetMask: "255.255.252.0", router: "192.168.4.1")
     static let staticB = StaticIPv4Config(ipAddress: "10.20.30.40", subnetMask: "255.255.255.0", router: "10.20.30.1")
+    static let staticWithDNS = StaticIPv4Config(
+        ipAddress: "192.168.4.185", subnetMask: "255.255.252.0", router: "192.168.4.1",
+        dnsServers: dns, searchDomains: searchDomains
+    )
     static func manual(_ value: StaticIPv4Config) -> IPv4Config {
         IPv4Config(mode: .manual, ipAddress: value.ipAddress, subnetMask: value.subnetMask, router: value.router)
     }
@@ -24,6 +30,8 @@ private enum Fixtures {
 private final class StubWiFiController: WiFiControlling {
     var ssid: String?
     var config: IPv4Config?
+    var dnsServers: [String] = []
+    var searchDomains: [String] = []
     var applyError: String?
     var snapshotError: String?
     var ssidReadError: String?
@@ -42,7 +50,8 @@ private final class StubWiFiController: WiFiControlling {
         if let snapshotError { throw StubError.failure(snapshotError) }
         return WiFiSnapshot(
             ssid: ssid, interfaceName: "en0", serviceName: "Wi-Fi",
-            config: config ?? IPv4Config(mode: .unknown)
+            config: config ?? IPv4Config(mode: .unknown),
+            dnsServers: dnsServers, searchDomains: searchDomains
         )
     }
 
@@ -52,8 +61,14 @@ private final class StubWiFiController: WiFiControlling {
         switch rule.mode {
         case .dhcp:
             config = Fixtures.dhcp
+            dnsServers = []
+            searchDomains = []
         case .staticIPv4:
-            if let staticConfig = rule.staticConfig { config = Fixtures.manual(staticConfig) }
+            if let staticConfig = rule.staticConfig {
+                config = Fixtures.manual(staticConfig)
+                if let dns = staticConfig.dnsServers { dnsServers = dns }
+                if let domains = staticConfig.searchDomains { searchDomains = domains }
+            }
         }
     }
 }
@@ -297,6 +312,74 @@ final class RuleEngineTests: SelfTestCase {
         XCTAssertTrue(h.controller.applyCalls.isEmpty)
         XCTAssertEqual(h.engine.applyCurrentRule(for: "Missing", now: h.t0), .noRule)
     }
+
+    func testStaticRuleIsReappliedWhenCapturedDNSIsMissing() throws {
+        let h = EngineHarness()
+        try h.store.upsert(WiFiRule(
+            ssid: "Office", mode: .staticIPv4,
+            staticConfig: Fixtures.staticWithDNS, updatedAt: h.t0
+        ))
+        h.controller.ssid = "Office"
+        // The IPv4 values match, but macOS dropped the DHCP-provided DNS after setmanual.
+        h.controller.config = Fixtures.manual(Fixtures.staticA)
+        h.controller.dnsServers = []
+        h.controller.searchDomains = []
+
+        guard case .applied = h.engine.tick(now: h.t0) else {
+            return XCTFail("IPv4 相同但 DNS 缺失时应重新应用规则")
+        }
+        XCTAssertEqual(h.controller.applyCalls.count, 1)
+        XCTAssertEqual(h.controller.applyCalls.first?.staticConfig, Fixtures.staticWithDNS)
+        XCTAssertEqual(h.controller.dnsServers, Fixtures.dns)
+        XCTAssertEqual(h.controller.searchDomains, Fixtures.searchDomains)
+    }
+
+    func testLegacyStaticRuleIsEnrichedFromLiveDNSBeforeEvaluation() throws {
+        let h = EngineHarness()
+        try h.store.upsert(WiFiRule(
+            ssid: "Office", mode: .staticIPv4,
+            staticConfig: Fixtures.staticA, updatedAt: h.t0
+        ))
+        h.controller.ssid = "Office"
+        h.controller.config = Fixtures.manual(Fixtures.staticA)
+        h.controller.dnsServers = Fixtures.dns
+        h.controller.searchDomains = Fixtures.searchDomains
+
+        XCTAssertEqual(h.engine.tick(now: h.t0), .unchanged)
+        XCTAssertTrue(h.controller.applyCalls.isEmpty, "IPv4 与实时 DNS 都一致时不应重跑 networksetup")
+
+        let upgraded = try XCTUnwrap(h.store.rule(for: "Office"))
+        XCTAssertEqual(upgraded.staticConfig?.dnsServers, Fixtures.dns)
+        XCTAssertEqual(upgraded.staticConfig?.searchDomains, Fixtures.searchDomains)
+        let reloaded = RuleStore(fileURL: h.store.fileURL)
+        try reloaded.load()
+        XCTAssertEqual(reloaded.rule(for: "Office")?.staticConfig?.dnsServers, Fixtures.dns)
+        XCTAssertEqual(reloaded.rule(for: "Office")?.staticConfig?.searchDomains, Fixtures.searchDomains)
+    }
+
+    func testLegacyStaticRuleCapturesDNSFromCurrentDHCPBeforeSwitching() throws {
+        let h = EngineHarness()
+        try h.store.upsert(WiFiRule(
+            ssid: "Office", mode: .staticIPv4,
+            staticConfig: Fixtures.staticA, updatedAt: h.t0
+        ))
+        h.controller.ssid = "Office"
+        h.controller.config = Fixtures.dhcp
+        h.controller.dnsServers = Fixtures.dns
+        h.controller.searchDomains = Fixtures.searchDomains
+
+        guard case .applied = h.engine.tick(now: h.t0) else {
+            return XCTFail("旧规则缺少 DNS 时应在切换前从当前 DHCP 配置补全")
+        }
+        XCTAssertEqual(h.controller.applyCalls.count, 1)
+        XCTAssertEqual(h.controller.applyCalls.first?.staticConfig, Fixtures.staticWithDNS)
+
+        let saved = try XCTUnwrap(h.store.rule(for: "Office"))
+        XCTAssertEqual(saved.staticConfig?.dnsServers, Fixtures.dns)
+        XCTAssertEqual(saved.staticConfig?.searchDomains, Fixtures.searchDomains)
+        XCTAssertEqual(h.controller.dnsServers, Fixtures.dns)
+        XCTAssertEqual(h.controller.searchDomains, Fixtures.searchDomains)
+    }
 }
 
 // MARK: - HelperService request handling
@@ -342,6 +425,34 @@ final class HelperServiceTests: SelfTestCase {
         let reloaded = RuleStore(fileURL: store.fileURL)
         try reloaded.load()
         XCTAssertEqual(reloaded.rules, [rule])
+    }
+
+    func testSaveCurrentStaticCapturesEffectiveDNSAndSearchDomains() throws {
+        controller.ssid = "Office"
+        controller.config = Fixtures.dhcp
+        controller.dnsServers = Fixtures.dns
+        controller.searchDomains = Fixtures.searchDomains
+
+        let response = service.handle(
+            HelperRequest(action: .saveCurrent, ssid: "Office", mode: .staticIPv4),
+            now: t0
+        )
+        XCTAssertTrue(response.ok, response.error ?? "")
+        XCTAssertEqual(response.message, "已保存并立即应用：已固定为 192.168.4.185。")
+
+        let rule = try XCTUnwrap(store.rule(for: "Office"))
+        XCTAssertEqual(rule.staticConfig, Fixtures.staticWithDNS)
+        XCTAssertEqual(rule.staticConfig?.dnsServers, ["114.114.114.114"])
+        XCTAssertEqual(rule.staticConfig?.searchDomains, ["lan"])
+        XCTAssertEqual(controller.applyCalls.count, 1)
+        XCTAssertEqual(controller.applyCalls.first?.staticConfig, Fixtures.staticWithDNS)
+        XCTAssertEqual(response.status?.snapshot?.config?.mode, .manual)
+        XCTAssertEqual(response.status?.snapshot?.dnsServers, Fixtures.dns)
+        XCTAssertEqual(response.status?.snapshot?.searchDomains, Fixtures.searchDomains)
+
+        let reloaded = RuleStore(fileURL: store.fileURL)
+        try reloaded.load()
+        XCTAssertEqual(reloaded.rule(for: "Office")?.staticConfig, Fixtures.staticWithDNS)
     }
 
     func testSaveCurrentDHCPFromManualActuallySwitchesOnce() throws {
@@ -561,12 +672,15 @@ final class NetworksetupControllerTests: SelfTestCase {
         return NetworksetupWiFiController(runner: runner, networksetupPath: "/usr/sbin/networksetup")
     }
 
-    func testApplyDHCPUsesAutoDetectedInterfaceAndNoOtherSettings() throws {
+    func testApplyDHCPRestoresAutomaticAddressAndDNS() throws {
         let runner = RecordingRunner()
         let controller = makeController(runner)
         try controller.apply(WiFiRule(ssid: "Home", mode: .dhcp))
         XCTAssertEqual(runner.calls, [
-            ["-listallhardwareports"], ["-listnetworkserviceorder"], ["-setdhcp", "Office WLAN"],
+            ["-listallhardwareports"], ["-listnetworkserviceorder"],
+            ["-setdhcp", "Office WLAN"],
+            ["-setdnsservers", "Office WLAN", "Empty"],
+            ["-setsearchdomains", "Office WLAN", "Empty"],
         ])
     }
 
@@ -580,6 +694,21 @@ final class NetworksetupControllerTests: SelfTestCase {
             ["-listallhardwareports"], ["-listnetworkserviceorder"],
             ["-setmanual", "Office WLAN", "192.168.4.185", "255.255.252.0", "192.168.4.1"],
             ["-setdhcp", "Office WLAN"],
+            ["-setdnsservers", "Office WLAN", "Empty"],
+            ["-setsearchdomains", "Office WLAN", "Empty"],
+        ])
+    }
+
+    func testApplyStaticWithCapturedDNSRestoresServersAndSearchDomains() throws {
+        let runner = RecordingRunner()
+        let controller = makeController(runner)
+        let rule = WiFiRule(ssid: "Office", mode: .staticIPv4, staticConfig: Fixtures.staticWithDNS)
+        try controller.apply(rule)
+        XCTAssertEqual(runner.calls, [
+            ["-listallhardwareports"], ["-listnetworkserviceorder"],
+            ["-setmanual", "Office WLAN", "192.168.4.185", "255.255.252.0", "192.168.4.1"],
+            ["-setdnsservers", "Office WLAN", "114.114.114.114"],
+            ["-setsearchdomains", "Office WLAN", "lan"],
         ])
     }
 
@@ -617,7 +746,47 @@ final class NetworksetupControllerTests: SelfTestCase {
         XCTAssertEqual(snapshot.config, Fixtures.dhcp)
         XCTAssertEqual(runner.calls, [
             ["-listallhardwareports"], ["-listnetworkserviceorder"],
-            ["-getairportnetwork", "en0"], ["-getinfo", "Office WLAN"],
+            ["-getairportnetwork", "en0"], ["-getinfo", "Office WLAN"], ["--dns"],
+        ])
+    }
+
+    func testSnapshotCapturesEffectiveDNSFromScutil() throws {
+        let runner = RecordingRunner()
+        let controller = makeController(runner)
+        runner.responses["-getairportnetwork"] = CommandResult(
+            standardOutput: "Current Wi-Fi Network: Home 5G\n", standardError: "", terminationStatus: 0
+        )
+        runner.responses["-getinfo"] = CommandResult(
+            standardOutput: "DHCP Configuration\nIP address: 192.168.4.185\nSubnet mask: 255.255.252.0\nRouter: 192.168.4.1\n",
+            standardError: "", terminationStatus: 0
+        )
+        runner.responses["--dns"] = CommandResult(
+            standardOutput: """
+            DNS configuration
+
+            resolver #1
+              search domain[0] : lan
+              search domain[1] : corp.local
+              nameserver[0] : 114.114.114.114
+              nameserver[1] : 8.8.8.8
+              if_index : 15 (en0)
+              flags    : Request A records
+
+            resolver #2
+              nameserver[0] : 10.0.0.53
+              if_index : 9 (en1)
+            """,
+            standardError: "", terminationStatus: 0
+        )
+
+        let snapshot = try controller.snapshot()
+        XCTAssertEqual(snapshot.ssid, "Home 5G")
+        XCTAssertEqual(snapshot.config, Fixtures.dhcp)
+        XCTAssertEqual(snapshot.dnsServers, ["114.114.114.114", "8.8.8.8"])
+        XCTAssertEqual(snapshot.searchDomains, ["lan", "corp.local"])
+        XCTAssertEqual(runner.calls, [
+            ["-listallhardwareports"], ["-listnetworkserviceorder"],
+            ["-getairportnetwork", "en0"], ["-getinfo", "Office WLAN"], ["--dns"],
         ])
     }
 
@@ -661,7 +830,7 @@ private final class ManualRuleTestHarness {
         directory = made.1
         let clock = self.clock
         controller = ReportedSSIDController(base: base, maxAge: 20, now: { clock.now })
-        service = HelperService(controller: controller, store: store, version: "1.1.0-test", retryInterval: 10)
+        service = HelperService(controller: controller, store: store, version: "1.2.0-test", retryInterval: 10)
     }
 
     deinit {
@@ -935,5 +1104,35 @@ final class ManualRuleAndSSIDReportTests: SelfTestCase {
         let decoded = try HelperCodec.decode(HelperRequest.self, from: try HelperCodec.encode(request))
         XCTAssertEqual(decoded, request)
         XCTAssertEqual(decoded.staticConfig, Fixtures.staticB)
+    }
+
+    func testSnapshotAndRuleRoundTripCapturedDNSSettings() throws {
+        let capture = WiFiSnapshot(
+            ssid: "Office",
+            interfaceName: "en0",
+            serviceName: "WiFi",
+            config: Fixtures.dhcp,
+            dnsServers: ["114.114.114.114", "2001:4860:4860::8888"],
+            searchDomains: ["lan", "corp.example.com"]
+        )
+        let snapshot = try HelperCodec.decode(
+            WiFiSnapshot.self,
+            from: try HelperCodec.encode(capture)
+        )
+        XCTAssertEqual(snapshot, capture)
+        XCTAssertEqual(snapshot.dnsServers, ["114.114.114.114", "2001:4860:4860::8888"])
+        XCTAssertEqual(snapshot.searchDomains, ["lan", "corp.example.com"])
+
+        let config = StaticIPv4Config(
+            ipAddress: "192.168.4.185", subnetMask: "255.255.252.0", router: "192.168.4.1",
+            dnsServers: ["114.114.114.114"], searchDomains: ["lan"]
+        )
+        let request = HelperRequest(
+            action: .saveManual, ssid: "Office", mode: .staticIPv4, staticConfig: config
+        )
+        let decoded = try HelperCodec.decode(HelperRequest.self, from: try HelperCodec.encode(request))
+        XCTAssertEqual(decoded, request)
+        XCTAssertEqual(decoded.staticConfig?.dnsServers, ["114.114.114.114"])
+        XCTAssertEqual(decoded.staticConfig?.searchDomains, ["lan"])
     }
 }

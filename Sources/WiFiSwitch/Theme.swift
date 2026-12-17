@@ -49,6 +49,16 @@ extension IPv4Config {
     }
 }
 
+enum NetworkDisplay {
+    static func dnsServers(_ servers: [String]) -> String {
+        servers.isEmpty ? "未读取到" : servers.joined(separator: " · ")
+    }
+
+    static func searchDomains(_ domains: [String]) -> String {
+        domains.isEmpty ? "未设置" : domains.joined(separator: " · ")
+    }
+}
+
 extension AppPhase {
     var statusTitle: String {
         switch self {

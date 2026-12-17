@@ -105,7 +105,7 @@ public final class RuleEngine {
     }
 
     private func applyForCurrentSSID(_ ssid: String, now: Date) -> ApplyOutcome {
-        guard let rule = store.rule(for: ssid) else {
+        guard var rule = store.rule(for: ssid) else {
             retrySSID = nil
             nextRetryAt = nil
             return .noRule
@@ -125,7 +125,16 @@ public final class RuleEngine {
         hasObserved = true
         lastObservedSSID = ssid
 
-        if snapshot.config?.matches(rule) == true {
+        // Rules saved before DNS/search-domain capture (or manually prepared rules left
+        // blank) are completed from the live DHCP configuration before the first apply.
+        // This repairs the missing-DNS bug without requiring the user to re-save the rule.
+        rule = enrichMissingNetworkSettingsIfNeeded(in: rule, from: snapshot)
+
+        if snapshot.config?.matches(
+            rule,
+            dnsServers: snapshot.dnsServers,
+            searchDomains: snapshot.searchDomains
+        ) == true {
             clearFailure()
             return .unchanged
         }
@@ -149,6 +158,35 @@ public final class RuleEngine {
         lastApplication = record
         clearFailure()
         return .applied(record)
+    }
+
+    private func enrichMissingNetworkSettingsIfNeeded(
+        in rule: WiFiRule,
+        from snapshot: WiFiSnapshot
+    ) -> WiFiRule {
+        guard rule.mode == .staticIPv4, var config = rule.staticConfig else { return rule }
+        var changed = false
+        if config.dnsServers == nil, !snapshot.dnsServers.isEmpty {
+            config.dnsServers = snapshot.dnsServers
+            changed = true
+        }
+        if config.searchDomains == nil, !snapshot.searchDomains.isEmpty {
+            config.searchDomains = snapshot.searchDomains
+            changed = true
+        }
+        guard changed else { return rule }
+
+        let upgraded = WiFiRule(
+            ssid: rule.ssid,
+            mode: .staticIPv4,
+            staticConfig: config,
+            isEnabled: rule.isEnabled,
+            updatedAt: rule.updatedAt
+        )
+        // Best effort persistence. Even if the write fails, applying the enriched rule
+        // fixes DNS for this connection; the next successful save/tick can try again.
+        _ = try? store.upsert(upgraded)
+        return upgraded
     }
 
     private func scheduleRetry(for ssid: String, now: Date, message: String) {

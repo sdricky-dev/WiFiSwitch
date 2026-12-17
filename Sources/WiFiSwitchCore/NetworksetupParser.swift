@@ -10,6 +10,16 @@ public struct WiFiService: Equatable, Sendable {
     }
 }
 
+public struct DNSSettings: Equatable, Sendable {
+    public var servers: [String]
+    public var searchDomains: [String]
+
+    public init(servers: [String] = [], searchDomains: [String] = []) {
+        self.servers = servers
+        self.searchDomains = searchDomains
+    }
+}
+
 public enum NetworksetupParser {
     /// Resolves the BSD interface (e.g. en0) and the service name (e.g. Wi-Fi) from two
     /// `networksetup` listings. Device matching takes priority so renamed services still work.
@@ -134,5 +144,86 @@ public enum NetworksetupParser {
         let mask = fields["subnet mask"] ?? fields["ipv4 subnet mask"]
         let router = fields["router"] ?? fields["ipv4 router"]
         return IPv4Config(mode: mode, ipAddress: ip, subnetMask: mask, router: router)
+    }
+
+    /// Parses the effective resolvers from `scutil --dns`.
+    ///
+    /// `networksetup -getdnsservers` only reports manually configured DNS; DNS learned from
+    /// DHCP (the normal case before switching to a fixed IP) is invisible there. The system
+    /// resolver configuration is the reliable source for both cases. Prefer the resolver
+    /// blocks belonging to the Wi‑Fi interface, falling back to the first unicast resolver
+    /// when the interface is unknown.
+    public static func parseDNSConfiguration(
+        fromScutilDNSOutput output: String,
+        interfaceName: String? = nil
+    ) -> DNSSettings {
+        var firstSection = output
+        if let scoped = output.range(of: "DNS configuration (for scoped queries)") {
+            firstSection = String(output[..<scoped.lowerBound])
+        }
+
+        struct Block {
+            var servers: [String] = []
+            var searchDomains: [String] = []
+            var interfaceIndex: String?
+            var isMulticastDNS = false
+        }
+
+        var blocks: [Block] = []
+        var current: Block?
+        for rawLine in firstSection.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("resolver #") {
+                if let current { blocks.append(current) }
+                current = Block()
+                continue
+            }
+            guard current != nil else { continue }
+
+            if line.hasPrefix("nameserver[") {
+                if let value = valueAfterColon(line), !value.isEmpty {
+                    current!.servers.append(value)
+                }
+            } else if line.hasPrefix("search domain[") {
+                if let value = valueAfterColon(line), !value.isEmpty {
+                    current!.searchDomains.append(value)
+                }
+            } else if line.hasPrefix("if_index") {
+                current!.interfaceIndex = valueAfterColon(line)
+            } else if line.hasPrefix("options"), line.lowercased().contains("mdns") {
+                current!.isMulticastDNS = true
+            }
+        }
+        if let current { blocks.append(current) }
+
+        var selected: [Block] = []
+        if let interfaceName, !interfaceName.isEmpty {
+            selected = blocks.filter {
+                $0.interfaceIndex?.contains("(\(interfaceName))") == true && !$0.isMulticastDNS
+            }
+        }
+        if selected.isEmpty {
+            if let first = blocks.first(where: { !$0.servers.isEmpty && !$0.isMulticastDNS }) {
+                selected = [first]
+            }
+        }
+
+        var servers: [String] = []
+        var searchDomains: [String] = []
+        for block in selected {
+            for server in block.servers where NetworkAddressValidator.isValidIPAddress(server) {
+                if !servers.contains(server) { servers.append(server) }
+            }
+            for domain in block.searchDomains where NetworkAddressValidator.isValidSearchDomain(domain) {
+                if !searchDomains.contains(domain) { searchDomains.append(domain) }
+            }
+        }
+        return DNSSettings(servers: servers, searchDomains: searchDomains)
+    }
+
+    private static func valueAfterColon(_ line: String) -> String? {
+        guard let colon = line.firstIndex(of: ":") else { return nil }
+        let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+        return value.isEmpty ? nil : value
     }
 }

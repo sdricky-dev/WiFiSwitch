@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 // MARK: - IPv4 validation
 
@@ -56,6 +57,29 @@ public enum IPv4Validator {
     }
 }
 
+/// Validators for the extra network settings captured together with a fixed IPv4 address.
+public enum NetworkAddressValidator {
+    /// DNS can use either IPv4 or IPv6 addresses. IPv6 literals are parsed by the system.
+    public static func isValidIPAddress(_ value: String) -> Bool {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed == value, !value.isEmpty else { return false }
+        if IPv4Validator.isValid(value) { return true }
+        var address = in6_addr()
+        return value.withCString { inet_pton(AF_INET6, $0, &address) } == 1
+    }
+
+    /// Search domains are passed to `networksetup -setsearchdomains`. Keep the check strict
+    /// enough to avoid injecting command output, while permitting common LAN names (`lan`,
+    /// `corp.example.com`) and internationalized labels.
+    public static func isValidSearchDomain(_ value: String) -> Bool {
+        guard !value.isEmpty, value.utf8.count <= 253 else { return false }
+        let forbidden = CharacterSet.whitespacesAndNewlines
+            .union(.controlCharacters)
+            .union(CharacterSet(charactersIn: "/\\"))
+        return value.unicodeScalars.allSatisfy { !forbidden.contains($0) }
+    }
+}
+
 // MARK: - Rule data
 
 public enum RuleMode: String, Codable, CaseIterable, Sendable {
@@ -81,7 +105,7 @@ public enum RuleMode: String, Codable, CaseIterable, Sendable {
         case .dhcp:
             return "每次连上这个 Wi‑Fi 时，自动切回 DHCP，由路由器重新分配地址。"
         case .staticIPv4:
-            return "保存当前获取到的 IPv4、子网掩码和路由器，下次连上时恢复为手动配置。"
+            return "保存当前获取到的 IPv4、子网掩码、路由器、DNS 和搜索域，下次连上时恢复为同一套配置。"
         }
     }
 
@@ -97,11 +121,24 @@ public struct StaticIPv4Config: Codable, Equatable, Hashable, Sendable {
     public var ipAddress: String
     public var subnetMask: String
     public var router: String
+    /// DNS servers active when the rule was captured. `nil` means "not recorded" (legacy
+    /// rules and manually created rules); an empty array means "explicitly no DNS servers".
+    public var dnsServers: [String]?
+    /// Search domains active when the rule was captured. Same nil/empty semantics as DNS.
+    public var searchDomains: [String]?
 
-    public init(ipAddress: String, subnetMask: String, router: String) {
+    public init(
+        ipAddress: String,
+        subnetMask: String,
+        router: String,
+        dnsServers: [String]? = nil,
+        searchDomains: [String]? = nil
+    ) {
         self.ipAddress = ipAddress
         self.subnetMask = subnetMask
         self.router = router
+        self.dnsServers = dnsServers
+        self.searchDomains = searchDomains
     }
 
     public var isValid: Bool {
@@ -188,6 +225,16 @@ public enum RuleValidator {
             if !IPv4Validator.isUsableRouter(config.router) {
                 throw RuleValidationError.invalidStaticConfiguration("路由器地址「\(config.router)」不可用")
             }
+            if let dnsServers = config.dnsServers {
+                for server in dnsServers where !NetworkAddressValidator.isValidIPAddress(server) {
+                    throw RuleValidationError.invalidStaticConfiguration("DNS 服务器「\(server)」不是有效的 IP 地址")
+                }
+            }
+            if let searchDomains = config.searchDomains {
+                for domain in searchDomains where !NetworkAddressValidator.isValidSearchDomain(domain) {
+                    throw RuleValidationError.invalidStaticConfiguration("搜索域「\(domain)」格式无效")
+                }
+            }
         }
     }
 }
@@ -226,16 +273,36 @@ public struct IPv4Config: Codable, Equatable, Sendable {
         return StaticIPv4Config(ipAddress: ipAddress, subnetMask: subnetMask, router: router).isValid
     }
 
-    public func matches(_ rule: WiFiRule) -> Bool {
+    /// Whether the live IPv4 configuration (and, when recorded in the rule, its DNS/search
+    /// domains) already matches `rule`.
+    public func matches(
+        _ rule: WiFiRule,
+        dnsServers: [String]? = nil,
+        searchDomains: [String]? = nil
+    ) -> Bool {
         switch rule.mode {
         case .dhcp:
             return mode == .dhcp
         case .staticIPv4:
             guard mode == .manual, let expected = rule.staticConfig else { return false }
-            return ipAddress == expected.ipAddress
+            let ipv4Matches = ipAddress == expected.ipAddress
                 && subnetMask == expected.subnetMask
                 && router == expected.router
+            guard ipv4Matches else { return false }
+            if let expectedDNS = expected.dnsServers {
+                guard let dnsServers,
+                      Self.normalizedList(dnsServers) == Self.normalizedList(expectedDNS) else { return false }
+            }
+            if let expectedDomains = expected.searchDomains {
+                guard let searchDomains,
+                      Self.normalizedList(searchDomains) == Self.normalizedList(expectedDomains) else { return false }
+            }
+            return true
         }
+    }
+
+    private static func normalizedList(_ values: [String]) -> [String] {
+        values.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
     }
 }
 
@@ -244,12 +311,41 @@ public struct WiFiSnapshot: Codable, Equatable, Sendable {
     public var interfaceName: String
     public var serviceName: String
     public var config: IPv4Config?
+    /// Effective DNS servers for the Wi‑Fi service (manual settings or those learned via DHCP).
+    public var dnsServers: [String]
+    /// Effective DNS search domains for the Wi‑Fi service.
+    public var searchDomains: [String]
 
-    public init(ssid: String?, interfaceName: String, serviceName: String, config: IPv4Config?) {
+    public init(
+        ssid: String?,
+        interfaceName: String,
+        serviceName: String,
+        config: IPv4Config?,
+        dnsServers: [String] = [],
+        searchDomains: [String] = []
+    ) {
         self.ssid = ssid
         self.interfaceName = interfaceName
         self.serviceName = serviceName
         self.config = config
+        self.dnsServers = dnsServers
+        self.searchDomains = searchDomains
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ssid, interfaceName, serviceName, config, dnsServers, searchDomains
+    }
+
+    /// Custom decoding keeps a new app able to read status from an older helper (whose
+    /// snapshot does not contain the DNS fields) long enough to show the version-update UI.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        ssid = try container.decodeIfPresent(String.self, forKey: .ssid)
+        interfaceName = try container.decode(String.self, forKey: .interfaceName)
+        serviceName = try container.decode(String.self, forKey: .serviceName)
+        config = try container.decodeIfPresent(IPv4Config.self, forKey: .config)
+        dnsServers = try container.decodeIfPresent([String].self, forKey: .dnsServers) ?? []
+        searchDomains = try container.decodeIfPresent([String].self, forKey: .searchDomains) ?? []
     }
 }
 

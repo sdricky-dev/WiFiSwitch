@@ -493,7 +493,9 @@ enum PreviewFixtures {
                         ipAddress: "192.168.50.40",
                         subnetMask: "255.255.255.0",
                         router: "192.168.50.1"
-                    )
+                    ),
+                    dnsServers: ["114.114.114.114"],
+                    searchDomains: ["lan"]
                 ),
                 rules: []
             )
@@ -523,7 +525,9 @@ enum PreviewFixtures {
             staticConfig: StaticIPv4Config(
                 ipAddress: "192.168.50.88",
                 subnetMask: "255.255.255.0",
-                router: "192.168.50.1"
+                router: "192.168.50.1",
+                dnsServers: ["114.114.114.114"],
+                searchDomains: ["lan"]
             ),
             isEnabled: true,
             updatedAt: now.addingTimeInterval(-3_600 * 5)
@@ -543,7 +547,9 @@ enum PreviewFixtures {
                 ipAddress: "192.168.50.105",
                 subnetMask: "255.255.255.0",
                 router: "192.168.50.1"
-            )
+            ),
+            dnsServers: ["114.114.114.114"],
+            searchDomains: ["lan"]
         )
         let last = LastApplication(
             ssid: "HomeNet-5G",

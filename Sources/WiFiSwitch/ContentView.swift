@@ -557,7 +557,7 @@ struct CurrentNetworkCard: View {
                 }
 
                 if let config = snapshot.config {
-                    metricsView(config)
+                    metricsView(config, dnsServers: snapshot.dnsServers, searchDomains: snapshot.searchDomains)
                 } else {
                     Text("尚未识别出 IPv4 配置，稍后会自动重试。")
                         .font(.system(size: 11))
@@ -592,7 +592,7 @@ struct CurrentNetworkCard: View {
                     }
                     Spacer(minLength: 0)
                 }
-                metricsView(config)
+                metricsView(config, dnsServers: snapshot.dnsServers, searchDomains: snapshot.searchDomains)
             }
         } else if let snapshot {
             HStack(alignment: .top, spacing: 10) {
@@ -642,14 +642,54 @@ struct CurrentNetworkCard: View {
     }
 
     @ViewBuilder
-    private func metricsView(_ config: IPv4Config) -> some View {
+    private func metricsView(
+        _ config: IPv4Config,
+        dnsServers: [String],
+        searchDomains: [String]
+    ) -> some View {
         if config.hasIPv4Details {
-            HStack(spacing: 0) {
-                MetricColumn(label: "IP 地址", value: config.ipAddress ?? "—")
-                metricDivider
-                MetricColumn(label: "子网掩码", value: config.subnetMask ?? "—")
-                metricDivider
-                MetricColumn(label: "路由器", value: config.router ?? "—")
+            VStack(spacing: 7) {
+                HStack(spacing: 0) {
+                    MetricColumn(label: "IP 地址", value: config.ipAddress ?? "—")
+                    metricDivider
+                    MetricColumn(label: "子网掩码", value: config.subnetMask ?? "—")
+                    metricDivider
+                    MetricColumn(label: "路由器", value: config.router ?? "—")
+                }
+
+                Rectangle()
+                    .fill(Color.primary.opacity(0.07))
+                    .frame(height: 1)
+
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text("DNS")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 34, alignment: .leading)
+                    Text(NetworkDisplay.dnsServers(dnsServers))
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .minimumScaleFactor(0.75)
+                        .help(NetworkDisplay.dnsServers(dnsServers))
+                    Spacer(minLength: 0)
+                }
+
+                if !searchDomains.isEmpty {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text("搜索域")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 34, alignment: .leading)
+                        Text(searchDomains.joined(separator: " · "))
+                            .font(.system(size: 10.5, weight: .medium))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .minimumScaleFactor(0.75)
+                            .help(searchDomains.joined(separator: " · "))
+                        Spacer(minLength: 0)
+                    }
+                }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
@@ -1073,6 +1113,15 @@ struct RuleRow: View {
                         .truncationMode(.middle)
                         .help(secondaryDetail)
                 }
+
+                if let tertiaryDetail {
+                    Text(tertiaryDetail)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary.opacity(0.88))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(tertiaryDetail)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -1157,6 +1206,20 @@ struct RuleRow: View {
             guard let config = rule.staticConfig else { return nil }
             return "掩码 \(config.subnetMask)  ·  路由器 \(config.router)"
         }
+    }
+
+    private var tertiaryDetail: String? {
+        guard rule.mode == .staticIPv4, let config = rule.staticConfig else { return nil }
+        var parts: [String] = []
+        if let dns = config.dnsServers {
+            parts.append("DNS \(dns.isEmpty ? "自动（无）" : dns.joined(separator: ", "))")
+        } else if config.searchDomains != nil {
+            parts.append("DNS 未记录")
+        }
+        if let domains = config.searchDomains, !domains.isEmpty {
+            parts.append("搜索域 \(domains.joined(separator: ", "))")
+        }
+        return parts.isEmpty ? "DNS 未记录 · 重新连接后自动补全" : parts.joined(separator: "  ·  ")
     }
 }
 

@@ -49,6 +49,8 @@ struct SaveRuleCard: View {
     private var isEditing: Bool { context.existingRule != nil }
     private var isStaticSelected: Bool { selectedMode == .staticIPv4 }
     private var staticIsUnavailable: Bool { isStaticSelected && !canFixStatic }
+    private var dnsServers: [String] { context.snapshot.dnsServers }
+    private var searchDomains: [String] { context.snapshot.searchDomains }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 13) {
@@ -139,6 +141,35 @@ struct SaveRuleCard: View {
                 sheetDivider
                 MetricColumn(label: "路由器", value: config?.router ?? "—")
             }
+
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text("DNS")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 34, alignment: .leading)
+                Text(NetworkDisplay.dnsServers(dnsServers))
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .minimumScaleFactor(0.75)
+                    .help(NetworkDisplay.dnsServers(dnsServers))
+                Spacer(minLength: 0)
+            }
+
+            if !searchDomains.isEmpty {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text("搜索域")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 34, alignment: .leading)
+                    Text(searchDomains.joined(separator: " · "))
+                        .font(.system(size: 10.5, weight: .medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(searchDomains.joined(separator: " · "))
+                    Spacer(minLength: 0)
+                }
+            }
         }
         .padding(11)
         .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
@@ -162,7 +193,7 @@ struct SaveRuleCard: View {
 
             ModeOptionRow(
                 mode: .staticIPv4,
-                subtitle: "保存这次获取的 IPv4 地址、子网掩码和路由器；下次连上时自动固定为同一组值。",
+                subtitle: "保存这次的 IPv4、掩码、路由器、DNS 和搜索域；下次连上时恢复同一套配置，IP 保持不变。",
                 selected: selectedMode == .staticIPv4,
                 disabled: !canFixStatic || isSaving
             ) {
@@ -199,7 +230,10 @@ struct SaveRuleCard: View {
     private var summaryText: String {
         if isStaticSelected {
             if canFixStatic, let config, let ip = config.ipAddress, let mask = config.subnetMask, let router = config.router {
-                return "将保存 IP \(ip)、掩码 \(mask)、路由器 \(router)。固定 IP 只在这个 Wi‑Fi 上生效。"
+                var parts = ["IP \(ip)", "掩码 \(mask)", "路由器 \(router)"]
+                if !dnsServers.isEmpty { parts.append("DNS \(dnsServers.joined(separator: ", "))") }
+                if !searchDomains.isEmpty { parts.append("搜索域 \(searchDomains.joined(separator: ", "))") }
+                return "将保存 \(parts.joined(separator: "、"))。固定 IP 只在这个 Wi‑Fi 上生效。"
             }
             return "当前连接没有完整有效的 IPv4 配置，无法生成固定 IP 规则。请改选“自动获取 IP（DHCP）”。"
         }

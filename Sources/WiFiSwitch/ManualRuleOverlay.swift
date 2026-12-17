@@ -246,6 +246,10 @@ struct ManualRuleCard: View {
                 ManualRuleField(label: "路由器", prompt: "例如 192.168.1.1", text: $router, monospaced: true)
                     .disabled(isSaving)
             }
+            Text("DNS 和搜索域会在连接该 Wi‑Fi 时自动记录，并随固定规则一起恢复。")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
